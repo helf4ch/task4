@@ -22,47 +22,51 @@ var dburl = "postgres://postgres:example@localhost:5432"
 //go:embed migrations/*.sql
 var embedMigrations embed.FS
 
-func applyMigrations() {
+func applyMigrations() error {
 	log.Println("apply migrations")
 
 	db, err := sql.Open("pgx", dburl)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
+	defer db.Close()
 
 	if err = db.Ping(); err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	if err := goose.SetDialect("postgres"); err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	if err := goose.Up(db, "migrations"); err != nil {
-		log.Fatal(err)
+		return err
 	}
+
+	return nil
 }
 
-func selectWhereWithStdDb() {
+func selectWhereWithStdDb() error {
 	log.Println("select and select ... where with database/sql")
 
 	db, err := sql.Open("pgx", dburl)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
+	defer db.Close()
 
 	if err = db.Ping(); err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	log.Println("connection is up")
 
 	ctx := context.Background()
 
-	query1 := "select * from users"
+	query1 := "select id, name, email from users"
 	rows1, err := db.QueryContext(ctx, query1)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer rows1.Close()
 
@@ -77,16 +81,17 @@ func selectWhereWithStdDb() {
 		)
 
 		if err := rows1.Scan(&id, &name, &email); err != nil {
-			log.Fatal(err)
+			return err
 		}
 
 		log.Println(id, name, email)
 	}
 
-	query2 := "select * from users where id > (select max(id)-2 from users)"
-	rows2, err := db.QueryContext(ctx, query2)
+	query2 := "select id, name, email from users where id > (select max(id)-$1 from users)"
+	paramMaxRows := 3
+	rows2, err := db.QueryContext(ctx, query2, paramMaxRows)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer rows2.Close()
 
@@ -101,11 +106,13 @@ func selectWhereWithStdDb() {
 		)
 
 		if err := rows2.Scan(&id, &name, &email); err != nil {
-			log.Fatal(err)
+			return err
 		}
 
 		log.Println(id, name, email)
 	}
+
+	return nil
 }
 
 type User struct {
@@ -114,13 +121,19 @@ type User struct {
 	Email string
 }
 
-func crudWithGorm() {
+func crudWithGorm() error {
 	log.Println("create, update, read, delete with gorm")
 
 	db, err := gorm.Open(postgres.Open(dburl), &gorm.Config{})
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
+
+	sqlDb, err := db.DB()
+	if err != nil {
+		return err
+	}
+	defer sqlDb.Close()
 
 	ctx := context.Background()
 
@@ -129,74 +142,109 @@ func crudWithGorm() {
 		Email: "Gorm@example.com",
 	}
 
-	result := gorm.WithResult()
-	if err := gorm.G[User](db, result).Create(ctx, &user); err != nil {
-		log.Fatal(err)
+	if err := gorm.G[User](db).Create(ctx, &user); err != nil {
+		return err
 	}
 
 	log.Println("create user")
 	log.Println(user)
 
 	if _, err := gorm.G[User](db).Where("id = ?", user.ID).Update(ctx, "name", "Postgres"); err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	user, err = gorm.G[User](db).Where("id = ?", user.ID).First(ctx)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	log.Println("update and read user")
 	log.Println(user)
 
 	if _, err := gorm.G[User](db).Where("id = ?", user.ID).Delete(ctx); err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	log.Println("delete user")
+
+	return err
 }
 
-func worker(db *pgxpool.Pool, ctx context.Context, i int) {
-	tx, _ := db.Begin(ctx)
+func worker(db *pgxpool.Pool, ctx context.Context, errch chan<- error, i int) {
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		errch <- err
+		return
+	}
+	defer tx.Rollback(ctx)
 
-	tx.Exec(
+	row := tx.QueryRow(
 		ctx,
-		"insert into users (name, email) values ($1, $2)",
+		"insert into users (name, email) values ($1, $2) returning id",
 		fmt.Sprintf("%d", i),
 		fmt.Sprintf("%d@example.com", i),
 	)
 
-	tx.Commit(ctx)
+	var id int
+	if err := row.Scan(&id); err != nil {
+		errch <- err
+		return
+	}
+
+	_, err = tx.Exec(
+		ctx,
+		"insert into users_meta (user_id, meta) values ($1, $2)",
+		fmt.Sprintf("%d", id),
+		fmt.Sprintf("meta %d", i),
+	)
+	if err != nil {
+		errch <- err
+		return
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		errch <- err
+		return
+	}
 }
 
-func transactionWithPool() {
+func transactionWithPool() error {
 	log.Println("transactions with pool")
 
 	ctx := context.Background()
 
 	db, err := pgxpool.New(ctx, dburl)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	var wg sync.WaitGroup
+	errch := make(chan error, 10)
 
 	log.Println("transactions begin")
 
 	for i := 0; i < 10; i++ {
 		wg.Go(func() {
-			worker(db, ctx, i+1)
+			worker(db, ctx, errch, i+1)
 		})
 	}
 
 	wg.Wait()
 
+	close(errch)
+
+	for err := range errch {
+		if err != nil {
+			log.Println("err in tx", err)
+		}
+	}
+
 	log.Println("transactions complete")
 
-	query := "select * from users"
+	query := "select id, name, email from users"
 	rows, err := db.Query(ctx, query)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer rows.Close()
 
@@ -211,16 +259,29 @@ func transactionWithPool() {
 		)
 
 		if err := rows.Scan(&id, &name, &email); err != nil {
-			log.Fatal(err)
+			return err
 		}
 
 		log.Println(id, name, email)
 	}
+
+	return nil
 }
 
 func main() {
-	applyMigrations()
-	selectWhereWithStdDb()
-	crudWithGorm()
-	transactionWithPool()
+	if err := applyMigrations(); err != nil {
+		log.Fatal(err)
+	}
+
+	if err := selectWhereWithStdDb(); err != nil {
+		log.Fatal(err)
+	}
+
+	if err := crudWithGorm(); err != nil {
+		log.Fatal(err)
+	}
+
+	if err := transactionWithPool(); err != nil {
+		log.Fatal(err)
+	}
 }

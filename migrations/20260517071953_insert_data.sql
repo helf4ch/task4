@@ -9,5 +9,11 @@ insert into users (name, email) values
 
 -- +goose Down
 -- +goose StatementBegin
-truncate table users;
+delete from users
+where email in (
+    'alpha@example.com',
+    'beta@example.com',
+    'gamma@example.com',
+    'theta@example.com'
+);
 -- +goose StatementEnd
